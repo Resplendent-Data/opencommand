@@ -12,8 +12,11 @@ use rune::{
 
 use crate::apps::{AppEntry, sample_apps};
 use crate::clipboard_history::{ClipEntry, ClipboardHistory};
+use crate::macos_observer::{
+    ScreenInfo, active_screen, is_display_connected, screen_for_logical_point,
+};
 use crate::predictor::{AppPredictor, PredictContext, canonical_key};
-use crate::prefs::Prefs;
+use crate::prefs::{Prefs, RelativePosition};
 use crate::provider::{QueryOutput, ResultKind, evaluate_query};
 use crate::updater::{UpdateState, apply_staged_update};
 
@@ -23,6 +26,9 @@ pub const INITIAL_HEIGHT: f32 = 526.0;
 const COPY_FEEDBACK_SECS: f64 = 1.4;
 const COPY_DISMISS_SECS: f64 = 0.55;
 const DRAG_SAVE_DEBOUNCE_SECS: f64 = 0.35;
+/// Grace period after a display plug/unplug notification during which macOS window repositioning
+/// is ignored so OS-clamped moves never overwrite the user's memorized position.
+const SCREEN_CHANGE_GRACE_SECS: f64 = 1.2;
 
 /// Active view mode inside the OpenCommand panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,16 +69,18 @@ pub struct OpenCommandState {
     pub icons: HashMap<PathBuf, Image>,
     pub handle: Option<AppHandle<OpenCommandState>>,
     pub window: Option<WindowHandle>,
-    /// Persisted user preferences (memorized drag position, etc.).
+    /// Persisted user preferences (per-display relative window placement).
     pub prefs: Prefs,
-    /// Last reported usable display work area `((x, y), (w, h))` in logical points.
-    pub last_work_area: Option<((f64, f64), (f32, f32))>,
+    /// Last known display identity & usable work area in top-down logical points.
+    pub last_screen: Option<ScreenInfo>,
     /// Last observed outer window position to distinguish real user drags from resizes.
     pub last_known_pos: Option<(f64, f64)>,
     /// Position we just set programmatically so `on_placement` doesn't mistake it for a user drag.
     pub expected_pos: Option<(f64, f64)>,
-    /// Whether the panel has settled its initial centered/restored placement.
+    /// Whether the panel has settled its initial placement on the active screen.
     pub placement_settled: bool,
+    /// Suppresses saving placement updates as user drags during display plug/unplug transitions.
+    pub ignore_drag_until: f64,
     /// Debounced timestamp when a dragged position should be written to disk.
     pub pending_pos_save_at: Option<f64>,
     /// Keeps the panel open when invoked via headless or `--no-auto-hide` debugging.
@@ -83,7 +91,6 @@ impl OpenCommandState {
     pub fn new(hotkey_label: String, auto_hide_on_blur: bool, prefs: Prefs) -> Self {
         let mut query = TextEdit::new("");
         query.focused = true;
-        let saved_pos = prefs.window_position;
         Self {
             mode: PanelMode::Launcher,
             query,
@@ -106,10 +113,11 @@ impl OpenCommandState {
             handle: None,
             window: None,
             prefs,
-            last_work_area: None,
-            last_known_pos: saved_pos,
-            expected_pos: saved_pos,
-            placement_settled: saved_pos.is_some(),
+            last_screen: None,
+            last_known_pos: None,
+            expected_pos: None,
+            placement_settled: false,
+            ignore_drag_until: 0.0,
             pending_pos_save_at: None,
             auto_hide_on_blur,
         }
@@ -526,19 +534,63 @@ impl OpenCommandState {
         tx.close_window();
     }
 
-    /// Computes exact dead-center coordinates on the display's usable work area.
-    fn dead_center_position(&self, panel_height: f32) -> Option<(f64, f64)> {
-        let ((wx, wy), (ww, wh)) = self.last_work_area?;
-        let x = (wx + ((f64::from(ww) - f64::from(PANEL_WIDTH)) * 0.5).max(0.0)).round();
-        let y = (wy + ((f64::from(wh) - f64::from(panel_height)) * 0.5).max(0.0)).round();
-        Some((x, y))
+    /// Resolves the live active screen under the cursor (falling back to cached screen in tests).
+    fn resolve_active_screen(&self) -> Option<ScreenInfo> {
+        active_screen().or_else(|| self.last_screen.clone())
     }
 
-    /// Re-centers the panel dead center on screen and forgets any custom drag offset.
+    /// Resolves the display owning `pos`, preferring live macOS screen lookup and falling back to
+    /// `placement.logical_work_area()` in headless tests.
+    fn resolve_screen_for_placement(
+        pos: (f64, f64),
+        content_h: f32,
+        placement: &WindowPlacement,
+    ) -> Option<ScreenInfo> {
+        let center = (
+            pos.0 + f64::from(PANEL_WIDTH) * 0.5,
+            pos.1 + f64::from(content_h.max(INITIAL_HEIGHT)) * 0.5,
+        );
+        if let Some(live) = screen_for_logical_point(center) {
+            return Some(live);
+        }
+        let wa = placement.logical_work_area()?;
+        let ((wx, wy), (ww, wh)) = wa;
+        Some(ScreenInfo {
+            key: format!(
+                "wa-{}x{}@{},{}",
+                ww.round() as i32,
+                wh.round() as i32,
+                wx.round() as i32,
+                wy.round() as i32
+            ),
+            work_area: wa,
+        })
+    }
+
+    /// Computes the clamped logical top-left position for `screen` based on per-screen memory
+    /// (falling back to the user's shared relative spot or dead center).
+    pub fn target_position_for_screen(&self, screen: &ScreenInfo, panel_height: f32) -> (f64, f64) {
+        let rel = self.prefs.position_for_display(Some(&screen.key));
+        rel.to_logical_in_work_area(screen.work_area, (PANEL_WIDTH, panel_height))
+    }
+
+    /// Re-centers the panel dead center on the active screen and forgets any custom drag offset
+    /// for this display (and the shared relative fallback).
     pub fn reset_position_to_center(&mut self) {
-        self.prefs.window_position = None;
+        let key = self.resolve_active_screen().map(|s| s.key);
+        self.prefs.reset_display_position(key.as_deref());
         self.pending_pos_save_at = None;
         self.prefs.save_async();
+        self.apply_target_position(INITIAL_HEIGHT);
+    }
+
+    /// Called when macOS posts `NSApplicationDidChangeScreenParametersNotification` (display
+    /// plugged, unplugged, or rearranged). Suppresses OS-initiated window moves from being saved
+    /// as fake user drags and snaps the panel cleanly onto the active display.
+    pub fn handle_screen_change(&mut self, tx: &mut Tx) {
+        self.ignore_drag_until = tx.clock() + SCREEN_CHANGE_GRACE_SECS;
+        self.pending_pos_save_at = None;
+        self.last_screen = None;
         self.apply_target_position(INITIAL_HEIGHT);
     }
 
@@ -546,14 +598,12 @@ impl OpenCommandState {
         let Some(win) = self.window.as_ref() else {
             return;
         };
-        if let Some(pos) = self.prefs.window_position {
+        if let Some(screen) = self.resolve_active_screen() {
+            let pos = self.target_position_for_screen(&screen, panel_height);
+            self.last_screen = Some(screen);
             self.expected_pos = Some(pos);
             self.last_known_pos = Some(pos);
             win.set_logical_position(pos);
-        } else if let Some(center) = self.dead_center_position(panel_height) {
-            self.expected_pos = Some(center);
-            self.last_known_pos = Some(center);
-            win.set_logical_position(center);
         } else {
             self.expected_pos = None;
             win.center();
@@ -563,23 +613,23 @@ impl OpenCommandState {
     /// Called by `App::on_placement` whenever the window moves or changes display/size.
     /// Returns `false` so dragging causes zero unnecessary UI redraws.
     pub fn handle_placement(&mut self, placement: WindowPlacement, tx: &mut Tx) -> bool {
-        if let Some(wa) = placement.logical_work_area() {
-            self.last_work_area = Some(wa);
-        }
         let pos = placement.logical_position();
         let (_, content_h) = placement.logical_content_size();
+        let screen = Self::resolve_screen_for_placement(pos, content_h, &placement);
 
-        // First settled placement when no custom drag position is saved: snap to true dead-center.
+        // First settled placement: place at the active screen's memorized/default spot (or center).
         if !self.placement_settled {
             self.placement_settled = true;
-            if self.prefs.window_position.is_none()
-                && let Some(center) = self.dead_center_position(content_h.max(INITIAL_HEIGHT))
-            {
-                let moved = (pos.0 - center.0).abs() > 2.0 || (pos.1 - center.1).abs() > 2.0;
-                self.last_known_pos = Some(center);
-                self.expected_pos = Some(center);
+            if let Some(scr) = screen {
+                let target = self.target_position_for_screen(&scr, INITIAL_HEIGHT);
+                let moved = (pos.0 - target.0).abs() > 2.0 || (pos.1 - target.1).abs() > 2.0;
+                self.last_screen = Some(scr);
+                self.last_known_pos = Some(target);
                 if moved && let Some(win) = self.window.as_ref() {
-                    win.set_logical_position(center);
+                    self.expected_pos = Some(target);
+                    win.set_logical_position(target);
+                } else {
+                    self.expected_pos = None;
                 }
                 return false;
             }
@@ -589,27 +639,68 @@ impl OpenCommandState {
 
         // Ignore programmatic moves we just requested ourselves.
         if let Some(exp) = self.expected_pos
-            && (pos.0 - exp.0).abs() <= 4.0
-            && (pos.1 - exp.1).abs() <= 4.0
+            && (pos.0 - exp.0).abs() <= 6.0
+            && (pos.1 - exp.1).abs() <= 6.0
         {
             self.expected_pos = None;
             self.last_known_pos = Some(pos);
+            if let Some(scr) = screen {
+                self.last_screen = Some(scr);
+            }
             return false;
         }
 
-        // Ignore pure content-height animations where `(x, y)` stayed put.
+        // Ignore OS window shuffles right after a display plug/unplug event.
+        if tx.clock() < self.ignore_drag_until {
+            self.last_known_pos = Some(pos);
+            if let Some(scr) = screen {
+                self.last_screen = Some(scr);
+            }
+            return false;
+        }
+
+        // If `on_placement` fires before `NSApplicationDidChangeScreenParametersNotification`
+        // when a monitor is unplugged, detect that the previous display disappeared and re-anchor
+        // cleanly instead of saving macOS's clamped corner coordinate as a user drag.
+        if let (Some(prev), Some(curr)) = (&self.last_screen, &screen)
+            && prev.key != curr.key
+            && !is_display_connected(&prev.key)
+        {
+            self.ignore_drag_until = tx.clock() + SCREEN_CHANGE_GRACE_SECS;
+            let target = self.target_position_for_screen(curr, INITIAL_HEIGHT);
+            self.last_screen = Some(curr.clone());
+            self.last_known_pos = Some(target);
+            self.expected_pos = Some(target);
+            if let Some(win) = self.window.as_ref() {
+                win.set_logical_position(target);
+            }
+            return false;
+        }
+
+        // Ignore pure content-height animations where `(x, y)` stayed put, and OS moves while hidden.
         let visible = self.handle.as_ref().is_none_or(AppHandle::is_visible);
         let moved_enough = self
             .last_known_pos
             .is_none_or(|prev| (pos.0 - prev.0).abs() > 2.0 || (pos.1 - prev.1).abs() > 2.0);
         self.last_known_pos = Some(pos);
 
-        if visible && moved_enough {
+        if visible
+            && moved_enough
+            && let Some(scr) = screen
+        {
             self.expected_pos = None;
-            self.prefs.window_position = Some(pos);
+            let rel = RelativePosition::from_logical_in_work_area(
+                pos,
+                scr.work_area,
+                (PANEL_WIDTH, INITIAL_HEIGHT),
+            );
+            self.prefs.set_display_position(Some(&scr.key), rel);
+            self.last_screen = Some(scr);
             let due = tx.clock() + DRAG_SAVE_DEBOUNCE_SECS;
             self.pending_pos_save_at = Some(due);
             tx.wake_at(due);
+        } else if let Some(scr) = screen {
+            self.last_screen = Some(scr);
         }
         false
     }

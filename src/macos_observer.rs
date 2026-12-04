@@ -18,6 +18,16 @@ pub struct WorkspaceSnapshot {
     pub running: HashSet<PathBuf>,
 }
 
+/// Live display identity and usable work area (excluding menu bar & Dock) in top-down logical points.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScreenInfo {
+    /// Hardware-stable display key (built-in vs external vendor/model/serial on macOS).
+    pub key: String,
+    /// Usable work area `((x, y), (w, h))` in top-down logical global desktop points, matching
+    /// `WindowPlacement::logical_work_area()` and `WindowHandle::set_logical_position()`.
+    pub work_area: ((f64, f64), (f32, f32)),
+}
+
 /// Pasteboard UTI markers set by password managers and ephemeral clipboard tools.
 /// Entries carrying any of these types are never recorded into clipboard history.
 #[cfg(target_os = "macos")]
@@ -41,8 +51,16 @@ mod platform {
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2::{ClassType, MainThreadMarker, msg_send};
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString, NSRunningApplication};
-    use objc2_foundation::{NSArray, NSDictionary, NSString, NSURL};
+    use objc2_app_kit::{NSEvent, NSPasteboard, NSPasteboardTypeString, NSRunningApplication, NSScreen};
+    use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSPoint, NSString, NSURL};
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGDisplayIsBuiltin(display: u32) -> i32;
+        fn CGDisplayVendorNumber(display: u32) -> u32;
+        fn CGDisplayModelNumber(display: u32) -> u32;
+        fn CGDisplaySerialNumber(display: u32) -> u32;
+    }
 
     /// `NSApplicationActivationPolicyRegular` = 0 (ignores menu-bar agents and background daemons).
     const ACTIVATION_POLICY_REGULAR: isize = 0;
@@ -50,12 +68,18 @@ mod platform {
 
     pub struct MacAppObserver {
         workspace_center: Option<Retained<AnyObject>>,
-        tokens: Vec<Retained<AnyObject>>,
+        workspace_tokens: Vec<Retained<AnyObject>>,
+        default_center: Option<Retained<AnyObject>>,
+        default_tokens: Vec<Retained<AnyObject>>,
     }
 
     impl MacAppObserver {
-        /// Starts observing macOS frontmost application switches on the main thread.
-        pub fn start(on_activate: impl Fn(PathBuf) + 'static) -> Option<Self> {
+        /// Starts observing macOS frontmost application switches and display configuration changes
+        /// (`NSApplicationDidChangeScreenParametersNotification`) on the main thread.
+        pub fn start(
+            on_activate: impl Fn(PathBuf) + 'static,
+            on_screen_change: impl Fn() + 'static,
+        ) -> Option<Self> {
             let _mtm = MainThreadMarker::new()?;
             let workspace_center: Option<Retained<AnyObject>> =
                 AnyClass::get(c"NSWorkspace").and_then(|cls| {
@@ -98,20 +122,183 @@ mod platform {
             };
 
             let token = token?;
-            Some(Self { workspace_center: Some(center), tokens: vec![token] })
+
+            // Also watch display plug/unplug/arrangement changes on `NSNotificationCenter.defaultCenter`.
+            let default_center: Option<Retained<AnyObject>> =
+                AnyClass::get(c"NSNotificationCenter").and_then(|cls| {
+                    // SAFETY: `defaultCenter` is a process-lifetime Foundation singleton.
+                    unsafe { msg_send![cls, defaultCenter] }
+                });
+            let mut default_tokens = Vec::new();
+            if let Some(ref dc) = default_center {
+                let screen_block = block2::RcBlock::new(move |_notif: *mut AnyObject| {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        on_screen_change();
+                    }));
+                });
+                let screen_notif =
+                    NSString::from_str("NSApplicationDidChangeScreenParametersNotification");
+                // SAFETY: `dc` is a live `NSNotificationCenter`; token is removed in `Drop`.
+                let screen_token: Option<Retained<AnyObject>> = unsafe {
+                    msg_send![
+                        &**dc,
+                        addObserverForName: &*screen_notif,
+                        object: std::ptr::null::<AnyObject>(),
+                        queue: std::ptr::null::<AnyObject>(),
+                        usingBlock: &*screen_block
+                    ]
+                };
+                if let Some(st) = screen_token {
+                    default_tokens.push(st);
+                }
+            }
+
+            Some(Self {
+                workspace_center: Some(center),
+                workspace_tokens: vec![token],
+                default_center,
+                default_tokens,
+            })
         }
     }
 
     impl Drop for MacAppObserver {
         fn drop(&mut self) {
             if let Some(center) = &self.workspace_center {
-                for token in self.tokens.drain(..) {
+                for token in self.workspace_tokens.drain(..) {
                     // SAFETY: `token` came from `addObserverForName:object:queue:usingBlock:` on `center`.
                     unsafe {
                         let _: () = msg_send![&**center, removeObserver: &*token];
                     }
                 }
             }
+            if let Some(center) = &self.default_center {
+                for token in self.default_tokens.drain(..) {
+                    // SAFETY: `token` came from `addObserverForName:object:queue:usingBlock:` on `center`.
+                    unsafe {
+                        let _: () = msg_send![&**center, removeObserver: &*token];
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns the live macOS display currently under the pointer (falling back to `mainScreen`
+    /// or the primary screen). Must be called on the main thread.
+    pub fn active_screen() -> Option<ScreenInfo> {
+        let mtm = MainThreadMarker::new()?;
+        let screens = NSScreen::screens(mtm);
+        let primary_height = screens.iter().next()?.frame().size.height;
+        let mouse: NSPoint = NSEvent::mouseLocation();
+
+        let target = screens
+            .iter()
+            .find(|s| rect_contains_point(s.frame(), mouse))
+            .or_else(|| NSScreen::mainScreen(mtm))
+            .or_else(|| screens.iter().next())?;
+        Some(screen_to_info(&target, primary_height))
+    }
+
+    /// Returns the live macOS display containing top-down logical global point `(x, y)` (falling
+    /// back to the nearest connected display). Must be called on the main thread.
+    pub fn screen_for_logical_point(pt: (f64, f64)) -> Option<ScreenInfo> {
+        let mtm = MainThreadMarker::new()?;
+        let screens = NSScreen::screens(mtm);
+        let primary_height = screens.iter().next()?.frame().size.height;
+        let appkit_pt = NSPoint::new(pt.0, primary_height - pt.1);
+
+        let target = screens
+            .iter()
+            .find(|s| rect_contains_point(s.frame(), appkit_pt))
+            .or_else(|| {
+                screens.iter().min_by(|a, b| {
+                    let da = dist2_to_rect(a.frame(), appkit_pt);
+                    let db = dist2_to_rect(b.frame(), appkit_pt);
+                    da.total_cmp(&db)
+                })
+            })?;
+        Some(screen_to_info(&target, primary_height))
+    }
+
+    /// Returns `true` if a display with hardware key `key` is currently connected.
+    /// Returns `true` off the main thread so callers conservatively avoid false disconnects.
+    pub fn is_display_connected(key: &str) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return true;
+        };
+        let screens = NSScreen::screens(mtm);
+        screens.iter().any(|s| screen_stable_key(&s) == key)
+    }
+
+    fn rect_contains_point(rect: objc2_foundation::NSRect, pt: NSPoint) -> bool {
+        pt.x >= rect.origin.x
+            && pt.x < rect.origin.x + rect.size.width
+            && pt.y >= rect.origin.y
+            && pt.y < rect.origin.y + rect.size.height
+    }
+
+    fn dist2_to_rect(rect: objc2_foundation::NSRect, pt: NSPoint) -> f64 {
+        let dx = if pt.x < rect.origin.x {
+            rect.origin.x - pt.x
+        } else if pt.x > rect.origin.x + rect.size.width {
+            pt.x - (rect.origin.x + rect.size.width)
+        } else {
+            0.0
+        };
+        let dy = if pt.y < rect.origin.y {
+            rect.origin.y - pt.y
+        } else if pt.y > rect.origin.y + rect.size.height {
+            pt.y - (rect.origin.y + rect.size.height)
+        } else {
+            0.0
+        };
+        dx * dx + dy * dy
+    }
+
+    fn screen_to_info(screen: &NSScreen, primary_height: f64) -> ScreenInfo {
+        let vf = screen.visibleFrame();
+        let top_y = primary_height - vf.origin.y - vf.size.height;
+        let work_area = (
+            (vf.origin.x, top_y),
+            (vf.size.width.max(0.0) as f32, vf.size.height.max(0.0) as f32),
+        );
+        let key = screen_stable_key(screen);
+        ScreenInfo { key, work_area }
+    }
+
+    fn screen_stable_key(screen: &NSScreen) -> String {
+        let desc = screen.deviceDescription();
+        let key = NSString::from_str("NSScreenNumber");
+        // SAFETY: `NSScreenNumber` in `NSScreen.deviceDescription` is an `NSNumber` holding the
+        // display's `CGDirectDisplayID` (`u32`). CoreGraphics query functions are pure read-only lookups.
+        let display_id: Option<u32> = unsafe {
+            let obj: *mut AnyObject = msg_send![&*desc, objectForKey: &*key];
+            if obj.is_null() {
+                None
+            } else {
+                let num: &NSNumber = &*obj.cast::<NSNumber>();
+                Some(num.unsignedIntValue())
+            }
+        };
+        let Some(id) = display_id else {
+            let f = screen.frame();
+            return format!("size-{}x{}", f.size.width.round() as i32, f.size.height.round() as i32);
+        };
+        // SAFETY: pure CoreGraphics display metadata getters for a valid `CGDirectDisplayID`.
+        let (is_builtin, vendor, model, serial) = unsafe {
+            (
+                CGDisplayIsBuiltin(id) != 0,
+                CGDisplayVendorNumber(id),
+                CGDisplayModelNumber(id),
+                CGDisplaySerialNumber(id),
+            )
+        };
+        if is_builtin {
+            format!("builtin-{vendor:x}-{model:x}")
+        } else if vendor != 0 || model != 0 || serial != 0 {
+            format!("ext-{vendor:x}-{model:x}-{serial:x}")
+        } else {
+            format!("display-{id}")
         }
     }
 
@@ -321,7 +508,10 @@ mod platform {
     pub struct MacAppObserver;
 
     impl MacAppObserver {
-        pub fn start(_on_activate: impl Fn(PathBuf) + 'static) -> Option<Self> {
+        pub fn start(
+            _on_activate: impl Fn(PathBuf) + 'static,
+            _on_screen_change: impl Fn() + 'static,
+        ) -> Option<Self> {
             None
         }
     }
@@ -337,6 +527,21 @@ mod platform {
     pub fn snapshot_workspace() -> WorkspaceSnapshot {
         WorkspaceSnapshot::default()
     }
+
+    pub fn active_screen() -> Option<ScreenInfo> {
+        None
+    }
+
+    pub fn screen_for_logical_point(_pt: (f64, f64)) -> Option<ScreenInfo> {
+        None
+    }
+
+    pub fn is_display_connected(_key: &str) -> bool {
+        true
+    }
 }
 
-pub use platform::{MacAppObserver, MacClipboardMonitor, snapshot_workspace};
+pub use platform::{
+    MacAppObserver, MacClipboardMonitor, active_screen, is_display_connected,
+    screen_for_logical_point, snapshot_workspace,
+};

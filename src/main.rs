@@ -192,7 +192,6 @@ fn main() {
     }
 
     let initial_prefs = if headless { Prefs::default() } else { Prefs::load() };
-    let saved_pos = initial_prefs.window_position;
 
     let hotkey_label = format_hotkey_label(&cfg.hotkey);
     let initial_hotkey = cfg.hotkey.clone();
@@ -267,12 +266,8 @@ fn main() {
             if s.pending_pos_save_at.take().is_some() {
                 s.prefs.save_async();
             }
-        });
-
-    app = match saved_pos {
-        Some(pos) => app.logical_position(pos),
-        None => app.centered(),
-    };
+        })
+        .centered();
 
     let handle = app.handle();
     let init_handle = handle.clone();
@@ -346,11 +341,19 @@ fn main() {
                 tx.instant();
             });
             let obs_handle = ready_handle.clone();
-            if let Some(observer) = MacAppObserver::start(move |bundle_path| {
-                obs_handle.update(move |s, tx| {
-                    s.observe_app_activation(&bundle_path, tx.scale());
-                });
-            }) {
+            let screen_handle = ready_handle.clone();
+            if let Some(observer) = MacAppObserver::start(
+                move |bundle_path| {
+                    obs_handle.update(move |s, tx| {
+                        s.observe_app_activation(&bundle_path, tx.scale());
+                    });
+                },
+                move || {
+                    screen_handle.update(|s, tx| {
+                        s.handle_screen_change(tx);
+                    });
+                },
+            ) {
                 *ready_observer.borrow_mut() = Some(observer);
             }
 
@@ -592,38 +595,78 @@ mod tests {
     }
 
     #[test]
-    fn memorizes_user_drag_and_resets_to_center() {
+    fn memorizes_user_drag_across_screens_ignores_unplug_clamps_and_resets_to_center() {
         let mut rt = make_runtime("");
+        // Initial settled placement on a 2560x1440 external monitor (logical work area 2560x1415).
+        let ext_work = ((3024, 50), (5120, 2830)); // physical at 2x => logical ((1512, 25), (2560, 1415))
         let first = WindowPlacement {
-            position: (800, 300),
-            content_size: (1320, 1096),
+            position: (4924, 938),
+            content_size: (1320, 1052),
             scale: 2.0,
-            work_area: Some(((0, 50), (3456, 2118))),
+            work_area: Some(ext_work),
             ..Default::default()
         };
         rt.update(|s, tx| {
             s.handle_placement(first, tx);
         });
-        assert!(rt.state.prefs.window_position.is_none());
+        assert!(rt.state.prefs.default_position.is_none());
 
-        // Simulate user dragging the panel to logical (220, 180) => physical (440, 360) at 2x.
+        // User drags OpenCommand slightly above center on the external monitor:
+        // logical (1512 + 950 = 2462, 25 + 222 = 247) => physical (4924, 494) at 2x.
         let dragged = WindowPlacement {
-            position: (440, 360),
-            content_size: (1320, 1096),
+            position: (4924, 494),
+            content_size: (1320, 1052),
             scale: 2.0,
-            work_area: Some(((0, 50), (3456, 2118))),
+            work_area: Some(ext_work),
             ..Default::default()
         };
         rt.update(|s, tx| {
             s.handle_placement(dragged, tx);
         });
-        assert_eq!(rt.state.prefs.window_position, Some((220.0, 180.0)));
+        let saved = rt
+            .state
+            .prefs
+            .default_position
+            .expect("drag should save normalized relative position");
+        assert!((saved.rx - 0.5).abs() < 0.02);
+        assert!((saved.ry - 0.25).abs() < 0.02);
+        assert_eq!(rt.state.prefs.per_display.len(), 1);
 
-        // Resetting clears the memorized drag offset back to centered mode.
+        // Simulate unplugging the external monitor: macOS notifies screen change and briefly
+        // shoves the window into a weird corner (0, 37) on the MacBook display.
+        rt.update(|s, tx| {
+            s.handle_screen_change(tx);
+        });
+        let os_clamped_corner = WindowPlacement {
+            position: (0, 74),
+            content_size: (1320, 1052),
+            scale: 2.0,
+            work_area: Some(((0, 74), (3024, 1890))), // logical 1512x945 MacBook screen
+            ..Default::default()
+        };
+        rt.update(|s, tx| {
+            s.handle_placement(os_clamped_corner, tx);
+        });
+        // The OS corner shove during unplug MUST NOT overwrite the user's memorized relative spot!
+        assert_eq!(rt.state.prefs.default_position, Some(saved));
+
+        // Summoning on the MacBook display maps the exact same relative spot cleanly inside bounds.
+        let laptop = macos_observer::ScreenInfo {
+            key: "builtin-610-a043".to_owned(),
+            work_area: ((0.0, 37.0), (1512.0, 945.0)),
+        };
+        let target = rt.state.target_position_for_screen(&laptop, INITIAL_HEIGHT);
+        assert!(target.0 >= 0.0 && target.0 + f64::from(PANEL_WIDTH) <= 1512.0);
+        assert!(target.1 >= 37.0 && target.1 + f64::from(INITIAL_HEIGHT) <= 37.0 + 945.0);
+        assert!((target.0 - 426.0).abs() <= 4.0);
+
+        // Resetting clears the memorized drag offset back to dead center.
         rt.update(|s, _| {
             s.reset_position_to_center();
         });
-        assert!(rt.state.prefs.window_position.is_none());
+        assert!(rt.state.prefs.default_position.is_none());
+        let centered = rt.state.target_position_for_screen(&laptop, INITIAL_HEIGHT);
+        assert_eq!(centered, (426.0, 247.0));
     }
 
     #[test]
