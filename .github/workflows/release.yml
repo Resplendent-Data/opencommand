@@ -48,20 +48,24 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Import Apple Developer ID certificate (optional)
-        if: ${{ secrets.APPLE_CERTIFICATE_P12 != '' }}
         env:
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD || 'opencommand-ci-keychain' }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
         run: |
+          if [ -z "${APPLE_CERTIFICATE_P12:-}" ]; then
+            echo "No APPLE_CERTIFICATE_P12 secret set; using ad-hoc codesigning."
+            exit 0
+          fi
+          KC_PASS="${KEYCHAIN_PASSWORD:-opencommand-ci-keychain}"
           KEYCHAIN_PATH="$RUNNER_TEMP/opencommand-signing.keychain-db"
           CERT_PATH="$RUNNER_TEMP/certificate.p12"
           echo "$APPLE_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security create-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
           security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
-          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KC_PASS" "$KEYCHAIN_PATH"
           security list-keychain -d user -s "$KEYCHAIN_PATH"
           IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application/ { print $2; exit }')"
           if [ -z "$IDENTITY" ]; then
@@ -75,12 +79,15 @@ jobs:
         run: ./scripts/bundle-macos.sh --target ${{ matrix.target }} --skip-build --package
 
       - name: Notarize and staple with Apple (optional)
-        if: ${{ secrets.APPLE_CERTIFICATE_P12 != '' && secrets.APPLE_ID != '' }}
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          if [ -z "${APPLE_SIGNING_IDENTITY:-}" ] || [ -z "${APPLE_ID:-}" ]; then
+            echo "Apple notarization secrets not configured; skipping notarization."
+            exit 0
+          fi
           VERSION="$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)"
           ZIP_PATH="dist/OpenCommand-v${VERSION}-macos-${{ matrix.arch }}.zip"
           DMG_PATH="dist/OpenCommand-v${VERSION}-macos-${{ matrix.arch }}.dmg"
@@ -92,7 +99,6 @@ jobs:
             --wait
 
           xcrun stapler staple "dist/OpenCommand.app"
-          # Re-archive the stapled .app for the in-app auto-updater
           rm -f "$ZIP_PATH"
           ditto -c -k --sequesterRsrc --keepParent "dist/OpenCommand.app" "$ZIP_PATH"
 
@@ -104,7 +110,7 @@ jobs:
           xcrun stapler staple "$DMG_PATH"
 
       - name: Clean up signing keychain
-        if: ${{ always() && env.SIGNING_KEYCHAIN_PATH != '' }}
+        if: always() && env.SIGNING_KEYCHAIN_PATH != ''
         run: |
           security delete-keychain "$SIGNING_KEYCHAIN_PATH" || true
           rm -f "$RUNNER_TEMP/certificate.p12"
@@ -139,9 +145,12 @@ jobs:
 
       - name: Resolve release tag
         id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
           elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           else
