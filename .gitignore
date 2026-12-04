@@ -1,0 +1,9 @@
+/target
+/dist
+*.dmg
+*.zip
+*.png
+!assets/AppIcon.png
+*.json
+!.vscode/
+.DS_Store
