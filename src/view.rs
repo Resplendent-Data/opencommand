@@ -8,7 +8,7 @@ use rune::{
 
 use crate::apps::{AppEntry, AppMatch};
 use crate::clipboard_history::{
-    ClipEntry, ClipKind, now_secs, relative_time_long, relative_time_short,
+    ClipEntry, ClipKind, format_bytes, now_secs, relative_time_long, relative_time_short,
 };
 use crate::icons;
 use crate::math::MathResult;
@@ -515,7 +515,7 @@ fn build_clipboard_body(s: &OpenCommandState, p: &Palette) -> El {
             "No matching clipboard items"
         };
         let hint = if is_empty_store {
-            "Copy text, links, code, or hex colors anywhere on your Mac"
+            "Copy text, images, links, code, or hex colors anywhere on your Mac"
         } else {
             "Try another keyword or clear your filter to see all clips"
         };
@@ -595,10 +595,33 @@ fn build_clipboard_body(s: &OpenCommandState, p: &Palette) -> El {
         .child(right_pane)
 }
 
-fn clip_kind_indicator(entry: &ClipEntry, selected: bool, p: &Palette) -> El {
+fn clip_kind_indicator(entry: &ClipEntry, selected: bool, s: &OpenCommandState, p: &Palette) -> El {
+    if entry.kind == ClipKind::Image {
+        if let Some(loaded) = s.clip_images.get(&entry.id).filter(|i| i.size().is_some()) {
+            return el()
+                .size(20.0, 20.0)
+                .radius(4.5)
+                .continuous_corners()
+                .clip_rounded(4.5)
+                .border(1.0, p.rim_border)
+                .pixels_fit(loaded.pixels(), SurfaceFit::Fill);
+        }
+        return el()
+            .size(20.0, 20.0)
+            .radius(4.5)
+            .continuous_corners()
+            .fill(p.kbd_bg_subtle)
+            .border(1.0, p.kbd_border_subtle)
+            .center()
+            .child(
+                icon(&icons::IMAGE, 12.0)
+                    .color(if selected { p.accent } else { p.text_tertiary }),
+            );
+    }
+
     if let Some(swatch) = entry.parsed_color() {
         return el()
-            .size(16.0, 16.0)
+            .size(20.0, 20.0)
             .center()
             .child(
                 el().size(13.0, 13.0)
@@ -613,12 +636,13 @@ fn clip_kind_indicator(entry: &ClipEntry, selected: bool, p: &Palette) -> El {
         ClipKind::Url => (&icons::LINK, if selected { p.accent } else { p.text_tertiary }),
         ClipKind::Code => (&icons::CODE, if selected { p.accent } else { p.text_tertiary }),
         ClipKind::Color => (&icons::TEXT_DOC, if selected { p.accent } else { p.text_tertiary }),
+        ClipKind::Image => (&icons::IMAGE, if selected { p.accent } else { p.text_tertiary }),
         ClipKind::Text => (
             &icons::TEXT_DOC,
             if selected { p.text_secondary } else { p.text_tertiary },
         ),
     };
-    el().size(16.0, 16.0).center().child(icon(glyph, 13.0).color(color))
+    el().size(20.0, 20.0).center().child(icon(glyph, 13.0).color(color))
 }
 
 fn build_clip_row(
@@ -666,10 +690,11 @@ fn build_clip_row(
             } else {
                 s.clip_selected = match_idx;
                 s.copy_toast = crate::state::CopyToast::Idle;
+                s.ensure_visible_clip_images(tx.scale(), false);
                 tx.haptic(rune::Haptic::Selection);
             }
         })
-        .child(clip_kind_indicator(entry, selected, p))
+        .child(clip_kind_indicator(entry, selected, s, p))
         .child(
             text(entry.preview.clone())
                 .truncate()
@@ -696,6 +721,7 @@ fn build_clip_preview(entry: &ClipEntry, s: &OpenCommandState, p: &Palette, now:
     let kind_icon = match entry.kind {
         ClipKind::Url => &icons::LINK,
         ClipKind::Code => &icons::CODE,
+        ClipKind::Image => &icons::IMAGE,
         ClipKind::Color | ClipKind::Text => &icons::TEXT_DOC,
     };
 
@@ -775,61 +801,111 @@ fn build_clip_preview(entry: &ClipEntry, s: &OpenCommandState, p: &Palette, now:
         .child(spacer())
         .child(copy_btn);
 
-    let mut preview_body = col()
-        .key("clip-preview-scroll")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .scroll_edge_fade(12.0)
-        .px(16.0)
-        .pt(4.0)
-        .pb(14.0)
-        .gap(12.0);
+    let preview_body = if entry.kind == ClipKind::Image {
+        let image_content =
+            if let Some(loaded) = s.clip_images.get(&entry.id).filter(|i| i.size().is_some()) {
+                el().key("clip-preview-image")
+                    .w_full()
+                    .h_full()
+                    .pixels_fit(loaded.pixels(), SurfaceFit::Fit)
+            } else {
+                col()
+                    .gap(6.0)
+                    .center()
+                    .child(icon(&icons::IMAGE, 24.0).color(p.text_tertiary))
+                    .child(
+                        text("Loading image…")
+                            .font(TextStyle::new(12.0, 460.0))
+                            .color(p.text_tertiary),
+                    )
+            };
 
-    if let Some(swatch) = entry.parsed_color() {
-        preview_body = preview_body.child(
-            el().key("clip-color-banner")
-                .w_full()
-                .h(68.0)
-                .radius(10.0)
-                .continuous_corners()
-                .fill(swatch)
-                .border(1.0, p.rim_border),
-        );
-    }
-
-    let (display_text, was_trimmed) = truncate_preview_text(&entry.text);
-    let (body_style, body_color) = match entry.kind {
-        ClipKind::Code => (TextStyle::new(12.5, 440.0).mono().lh(19.5), p.text),
-        ClipKind::Color => (TextStyle::new(15.0, 560.0).mono().lh(22.0), p.text),
-        ClipKind::Url => (TextStyle::new(13.0, 460.0).lh(20.0), p.accent),
-        ClipKind::Text => (TextStyle::new(13.5, 430.0).lh(20.5), p.text),
-    };
-
-    preview_body = preview_body.child(
-        text(display_text)
-            .key("clip-preview-text")
+        col()
+            .key("clip-preview-image-frame")
             .w_full()
-            .wrap_anywhere()
-            .font(body_style)
-            .color(body_color),
-    );
+            .grow(1.0)
+            .min_h(0.0)
+            .px(16.0)
+            .pt(4.0)
+            .pb(14.0)
+            .child(
+                el().w_full()
+                    .h_full()
+                    .radius(10.0)
+                    .continuous_corners()
+                    .clip_rounded(10.0)
+                    .fill(p.kbd_bg_subtle)
+                    .border(1.0, p.divider)
+                    .px(10.0)
+                    .py(10.0)
+                    .center()
+                    .child(image_content),
+            )
+    } else {
+        let mut body = col()
+            .key("clip-preview-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .scroll_edge_fade(12.0)
+            .px(16.0)
+            .pt(4.0)
+            .pb(14.0)
+            .gap(12.0);
 
-    if was_trimmed {
-        preview_body = preview_body.child(
-            text("Preview truncated — full clip will be copied")
-                .font(TextStyle::new(11.0, 460.0).italic())
-                .color(p.text_tertiary),
+        if let Some(swatch) = entry.parsed_color() {
+            body = body.child(
+                el().key("clip-color-banner")
+                    .w_full()
+                    .h(68.0)
+                    .radius(10.0)
+                    .continuous_corners()
+                    .fill(swatch)
+                    .border(1.0, p.rim_border),
+            );
+        }
+
+        let (display_text, was_trimmed) = truncate_preview_text(&entry.text);
+        let (body_style, body_color) = match entry.kind {
+            ClipKind::Code => (TextStyle::new(12.5, 440.0).mono().lh(19.5), p.text),
+            ClipKind::Color => (TextStyle::new(15.0, 560.0).mono().lh(22.0), p.text),
+            ClipKind::Url => (TextStyle::new(13.0, 460.0).lh(20.0), p.accent),
+            ClipKind::Image | ClipKind::Text => (TextStyle::new(13.5, 430.0).lh(20.5), p.text),
+        };
+
+        body = body.child(
+            text(display_text)
+                .key("clip-preview-text")
+                .w_full()
+                .wrap_anywhere()
+                .font(body_style)
+                .color(body_color),
         );
-    }
+
+        if was_trimmed {
+            body = body.child(
+                text("Preview truncated — full clip will be copied")
+                    .font(TextStyle::new(11.0, 460.0).italic())
+                    .color(p.text_tertiary),
+            );
+        }
+        body
+    };
 
     let time_str = relative_time_long(entry.copied_at, now);
     let source_str = match entry.source_app.as_deref() {
         Some(app) => format!("Copied from {app} · {time_str}"),
         None => format!("Copied {time_str}"),
     };
-    let stats_str = if entry.line_count > 1 {
+    let stats_str = if entry.kind == ClipKind::Image {
+        format!(
+            "{} × {} · {}",
+            entry.image_width,
+            entry.image_height,
+            format_bytes(entry.image_bytes)
+        )
+    } else if entry.line_count > 1 {
         format!("{} chars · {} lines", entry.char_count, entry.line_count)
     } else {
         format!("{} chars", entry.char_count)

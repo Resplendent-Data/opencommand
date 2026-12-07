@@ -72,6 +72,13 @@ pub static TEXT_DOC: Icon = Icon {
     body: r#"<path d="M5 7.5H19M5 12H16.5M5 16.5H13" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"/>"#,
 };
 
+/// Minimalist photo frame glyph for image clips.
+pub static IMAGE: Icon = Icon {
+    name: "oc-image",
+    view: 24.0,
+    body: r#"<rect x="3.5" y="4.5" width="17" height="15" rx="2.6" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="9" cy="9.5" r="1.4" fill="currentColor"/><path d="M4.5 16.8L9.2 12.2C9.7 11.7 10.5 11.7 11 12.2L13.6 14.8L15.4 13C15.9 12.5 16.7 12.5 17.2 13L19.8 15.6" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 /// Compact back chevron for leaving Clipboard History mode.
 pub static BACK: Icon = Icon {
     name: "oc-back",

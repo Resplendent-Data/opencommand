@@ -6,14 +6,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{
-    AppHandle, Haptic, Image, ImageCache, ImpactStrength, TextEdit, Tx, Waker, WindowHandle,
-    WindowPlacement,
+    AppHandle, ClipboardContent, ClipboardImage, Haptic, Image, ImageCache, ImpactStrength,
+    TextEdit, Tx, Waker, WindowHandle, WindowPlacement,
 };
 
 use crate::apps::{AppEntry, sample_apps};
-use crate::clipboard_history::{ClipEntry, ClipboardHistory};
+use crate::clipboard_history::{
+    ClipEntry, ClipImageMeta, ClipKind, ClipboardHistory, PromotedClip, read_image_clip_png,
+};
 use crate::macos_observer::{
-    ScreenInfo, active_screen, is_display_connected, screen_for_logical_point,
+    ObservedClip, ScreenInfo, active_screen, is_display_connected, screen_for_logical_point,
 };
 use crate::predictor::{AppPredictor, PredictContext, canonical_key};
 use crate::prefs::{Prefs, RelativePosition};
@@ -67,6 +69,8 @@ pub struct OpenCommandState {
     pub update_state: UpdateState,
     pub cache: Option<ImageCache>,
     pub icons: HashMap<PathBuf, Image>,
+    /// Lazily decoded thumbnails/previews for `ClipKind::Image` entries, keyed by `ClipEntry::id`.
+    pub clip_images: HashMap<u64, Image>,
     pub handle: Option<AppHandle<OpenCommandState>>,
     pub window: Option<WindowHandle>,
     /// Persisted user preferences (per-display relative window placement).
@@ -110,6 +114,7 @@ impl OpenCommandState {
             update_state: UpdateState::Idle,
             cache: None,
             icons: HashMap::new(),
+            clip_images: HashMap::new(),
             handle: None,
             window: None,
             prefs,
@@ -158,7 +163,12 @@ impl OpenCommandState {
     }
 
     /// Loads deterministic clipboard history entries in Clipboard History view for snapshots & tests.
-    pub fn load_clipboard_scene_fixture(&mut self, query_text: &str, selected: usize) {
+    pub fn load_clipboard_scene_fixture(
+        &mut self,
+        query_text: &str,
+        selected: usize,
+        load_images: bool,
+    ) {
         self.apps = sample_apps();
         self.indexing = false;
         self.clipboard_history = ClipboardHistory::sample_fixture();
@@ -168,6 +178,10 @@ impl OpenCommandState {
         self.recompute_clips();
         if !self.clip_matches.is_empty() {
             self.clip_selected = selected.min(self.clip_matches.len() - 1);
+        }
+        if load_images {
+            self.init_icon_cache(Arc::new(|| {}));
+            self.ensure_visible_clip_images(2.0, true);
         }
     }
 
@@ -181,25 +195,51 @@ impl OpenCommandState {
 
     /// Installs persisted clipboard history loaded off-thread, preserving any fresh clips captured
     /// during startup before disk load completed.
-    pub fn set_clipboard_history(&mut self, mut loaded: ClipboardHistory) {
+    pub fn set_clipboard_history(&mut self, mut loaded: ClipboardHistory, scale: f32) {
         let early: Vec<ClipEntry> = self.clipboard_history.entries().to_vec();
         for entry in early.into_iter().rev() {
-            loaded.push_at(entry.text, entry.source_app, entry.copied_at, false);
+            if entry.kind == ClipKind::Image {
+                if let (Some(path), Some(hash)) = (entry.image_path, entry.image_hash) {
+                    let meta = ClipImageMeta {
+                        path,
+                        hash,
+                        width: entry.image_width,
+                        height: entry.image_height,
+                        byte_len: entry.image_bytes,
+                    };
+                    loaded.push_image_at(meta, entry.source_app, entry.copied_at, entry.inline_png, false);
+                }
+            } else {
+                loaded.push_at(entry.text, entry.source_app, entry.copied_at, false);
+            }
         }
         self.clipboard_history = loaded;
         self.recompute_clips();
-        if self.mode == PanelMode::Launcher {
+        if self.mode == PanelMode::Clipboard {
+            self.ensure_visible_clip_images(scale, false);
+        } else {
             self.recompute_results();
         }
     }
 
-    /// Records a newly observed macOS clipboard copy from `MacClipboardMonitor`.
-    pub fn observe_clipboard_text(&mut self, text: String, source_app: Option<String>) -> bool {
-        if !self.clipboard_history.push(text, source_app) {
+    /// Records a newly observed macOS clipboard copy (text or image) from `MacClipboardMonitor`.
+    pub fn observe_clipboard(
+        &mut self,
+        clip: ObservedClip,
+        source_app: Option<String>,
+        scale: f32,
+    ) -> bool {
+        let changed = match clip {
+            ObservedClip::Text(text) => self.clipboard_history.push(text, source_app),
+            ObservedClip::Image(meta) => self.clipboard_history.push_image(meta, source_app),
+        };
+        if !changed {
             return false;
         }
         self.recompute_clips();
-        if self.mode == PanelMode::Launcher {
+        if self.mode == PanelMode::Clipboard {
+            self.ensure_visible_clip_images(scale, false);
+        } else {
             self.recompute_results();
         }
         true
@@ -272,6 +312,7 @@ impl OpenCommandState {
         self.copy_toast = CopyToast::Idle;
         self.clip_selected = 0;
         self.recompute_clips();
+        self.ensure_visible_clip_images(tx.scale(), false);
         tx.haptic(Haptic::Selection);
         tx.focus("search-input", false);
     }
@@ -321,6 +362,56 @@ impl OpenCommandState {
         }
     }
 
+    /// Lazily decodes visible `ClipKind::Image` thumbnails/previews off the UI thread.
+    pub fn ensure_visible_clip_images(&mut self, scale: f32, wait: bool) {
+        let live_ids: HashSet<u64> = self
+            .clipboard_history
+            .entries()
+            .iter()
+            .filter(|e| e.kind == ClipKind::Image)
+            .map(|e| e.id)
+            .collect();
+        self.clip_images.retain(|id, _| live_ids.contains(id));
+
+        let Some(cache) = self.cache.as_ref() else {
+            return;
+        };
+        let scale = if scale.is_finite() && scale >= 1.0 { scale } else { 2.0 };
+        let entries = self.clipboard_history.entries();
+        let mut target_indices: Vec<usize> = self.clip_matches.iter().take(24).copied().collect();
+        if let Some(&sel_idx) = self.clip_matches.get(self.clip_selected)
+            && !target_indices.contains(&sel_idx)
+        {
+            target_indices.push(sel_idx);
+        }
+
+        let mut requested = Vec::new();
+        for entry_idx in target_indices {
+            let Some(entry) = entries.get(entry_idx) else {
+                continue;
+            };
+            if entry.kind != ClipKind::Image || self.clip_images.contains_key(&entry.id) {
+                continue;
+            }
+            let img = if let Some(bytes) = entry.inline_png.as_ref() {
+                cache.load_scaled(Arc::clone(bytes), 340.0, scale)
+            } else if let Some(path) = entry.image_path.as_ref() {
+                cache.file_scaled(path, 340.0, scale)
+            } else {
+                continue;
+            };
+            if wait {
+                requested.push(img.clone());
+            }
+            self.clip_images.insert(entry.id, img);
+        }
+        if wait {
+            for img in requested {
+                let _ = img.wait();
+            }
+        }
+    }
+
     pub fn move_selection(&mut self, delta: isize, tx: &mut Tx) {
         if self.mode == PanelMode::Clipboard {
             self.move_clip_selection(delta, tx);
@@ -343,6 +434,7 @@ impl OpenCommandState {
             return;
         }
         self.clip_selected = (self.clip_selected as isize + delta).rem_euclid(n as isize) as usize;
+        self.ensure_visible_clip_images(tx.scale(), false);
         tx.haptic(Haptic::Selection);
         if let Some(entry) = self.selected_clip() {
             tx.scroll_into_view(format!("clip-row-{}", entry.id));
@@ -369,6 +461,7 @@ impl OpenCommandState {
             PanelMode::Clipboard => {
                 self.clip_selected = 0;
                 self.recompute_clips();
+                self.ensure_visible_clip_images(tx.scale(), false);
             }
         }
         tx.focus("search-input", false);
@@ -385,6 +478,7 @@ impl OpenCommandState {
             PanelMode::Clipboard => {
                 self.clip_selected = 0;
                 self.recompute_clips();
+                self.ensure_visible_clip_images(tx.scale(), false);
             }
         }
     }
@@ -421,8 +515,8 @@ impl OpenCommandState {
         }
     }
 
-    /// Recopies the clipboard entry at `match_idx` into the system clipboard, promotes it to #1,
-    /// and either dismisses instantaneously (`dismiss_after = true`) or shows a brief toast.
+    /// Recopies the clipboard entry (text or image) at `match_idx` into the system clipboard,
+    /// promotes it to #1, and either dismisses instantaneously (`dismiss_after = true`) or shows a toast.
     pub fn recopy_clip_at(&mut self, match_idx: usize, dismiss_after: bool, tx: &mut Tx) {
         let Some(&entry_idx) = self.clip_matches.get(match_idx) else {
             return;
@@ -430,10 +524,23 @@ impl OpenCommandState {
         let Some(id) = self.clipboard_history.entries().get(entry_idx).map(|e| e.id) else {
             return;
         };
-        let Some(text) = self.clipboard_history.promote_by_id(id) else {
+        let Some(payload) = self.clipboard_history.promote_by_id(id) else {
             return;
         };
-        tx.copy(text);
+        match payload {
+            PromotedClip::Text(text) => {
+                tx.copy(text);
+            }
+            PromotedClip::Image { path, inline_png } => {
+                let Some(png_bytes) = read_image_clip_png(path.as_deref(), inline_png.as_ref()) else {
+                    return;
+                };
+                let Some(clip_img) = ClipboardImage::from_png(png_bytes) else {
+                    return;
+                };
+                tx.copy_rich(ClipboardContent::new("").with_image(clip_img));
+            }
+        }
         tx.haptic(Haptic::Impact(ImpactStrength::Light));
         if dismiss_after {
             self.dismiss(tx);
@@ -457,6 +564,7 @@ impl OpenCommandState {
             return;
         };
         if self.clipboard_history.remove_by_id(id) {
+            self.clip_images.remove(&id);
             self.recompute_clips();
             tx.haptic(Haptic::Impact(ImpactStrength::Light));
         }
@@ -468,6 +576,7 @@ impl OpenCommandState {
             return;
         }
         self.clipboard_history.clear();
+        self.clip_images.clear();
         self.clip_selected = 0;
         self.recompute_clips();
         tx.haptic(Haptic::Impact(ImpactStrength::Light));

@@ -11,6 +11,15 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
+use crate::clipboard_history::ClipImageMeta;
+
+/// Payload observed from `NSPasteboard.generalPasteboard` off the UI thread.
+#[derive(Clone, Debug)]
+pub enum ObservedClip {
+    Text(String),
+    Image(ClipImageMeta),
+}
+
 /// Snapshot of currently active macOS user applications.
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceSnapshot {
@@ -51,8 +60,15 @@ mod platform {
     use objc2::rc::{Retained, autoreleasepool};
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2::{ClassType, MainThreadMarker, msg_send};
-    use objc2_app_kit::{NSEvent, NSPasteboard, NSPasteboardTypeString, NSRunningApplication, NSScreen};
-    use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSPoint, NSString, NSURL};
+    use objc2_app_kit::{
+        NSBitmapImageFileType, NSBitmapImageRep, NSEvent, NSPasteboard, NSPasteboardTypePNG,
+        NSPasteboardTypeString, NSPasteboardTypeTIFF, NSRunningApplication, NSScreen,
+    };
+    use objc2_foundation::{NSArray, NSData, NSDictionary, NSNumber, NSPoint, NSString, NSURL};
+
+    use crate::clipboard_history::{MAX_IMAGE_BYTES, persist_image_png};
+
+    const MAX_TIFF_BYTES: usize = 8 * MAX_IMAGE_BYTES;
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
@@ -310,8 +326,10 @@ mod platform {
 
     impl MacClipboardMonitor {
         /// Starts watching the macOS system clipboard off the UI thread.
-        /// Invokes `on_clip(text, source_app)` whenever a new non-sensitive text clip is copied.
-        pub fn start(on_clip: impl Fn(String, Option<String>) + Send + 'static) -> Option<Self> {
+        /// Invokes `on_clip(clip, source_app)` whenever a new non-sensitive text or image clip is copied.
+        pub fn start(
+            on_clip: impl Fn(ObservedClip, Option<String>) + Send + 'static,
+        ) -> Option<Self> {
             let stop = Arc::new((Mutex::new(false), Condvar::new()));
             let thread_stop = stop.clone();
 
@@ -324,9 +342,9 @@ mod platform {
                     loop {
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             autoreleasepool(|_| {
-                                if let Some((count, text)) = read_pasteboard_if_changed(last_change_count) {
+                                if let Some((count, clip)) = read_pasteboard_if_changed(last_change_count) {
                                     last_change_count = Some(count);
-                                    if let Some(clip) = text {
+                                    if let Some(clip) = clip {
                                         let source = if initial_poll {
                                             None
                                         } else {
@@ -373,12 +391,12 @@ mod platform {
         }
     }
 
-    /// Checks `NSPasteboard.generalPasteboard.changeCount`. Returns `Some((new_count, maybe_text))`
-    /// only when the change count advanced; returns `Some((new_count, None))` for non-text or
+    /// Checks `NSPasteboard.generalPasteboard.changeCount`. Returns `Some((new_count, maybe_clip))`
+    /// only when the change count advanced; returns `Some((new_count, None))` for unsupported or
     /// concealed/password-manager copies so the change count is still recorded.
-    fn read_pasteboard_if_changed(last_count: Option<isize>) -> Option<(isize, Option<String>)> {
+    fn read_pasteboard_if_changed(last_count: Option<isize>) -> Option<(isize, Option<ObservedClip>)> {
         // SAFETY: `NSPasteboard.generalPasteboard` is thread-safe for read-only inspection when
-        // wrapped in an autoreleasepool; `NSPasteboardTypeString` is an immutable AppKit static.
+        // wrapped in an autoreleasepool; `NSPasteboardType*` constants are immutable AppKit statics.
         unsafe {
             let pb: Option<Retained<NSPasteboard>> =
                 msg_send![NSPasteboard::class(), generalPasteboard];
@@ -388,12 +406,30 @@ mod platform {
                 return None;
             }
 
+            let mut has_png = false;
+            let mut has_jpeg = false;
+            let mut has_tiff = false;
+            let mut has_file_url = false;
+            let mut has_rtf = false;
+
             if let Some(types) = pb.types() {
                 let n = types.count();
                 for i in 0..n {
                     let ty = types.objectAtIndex(i).to_string();
                     if CONCEALED_PASTEBOARD_TYPES.contains(&ty.as_str()) {
                         return Some((count, None));
+                    }
+                    match ty.as_str() {
+                        "public.png" | "Apple PNG pasteboard type" => has_png = true,
+                        "public.jpeg" | "public.jpeg-2000" => has_jpeg = true,
+                        "public.tiff" | "NeXT TIFF v4.0 pasteboard type" => has_tiff = true,
+                        "public.file-url" | "NSFilenamesPboardType" => has_file_url = true,
+                        "public.rtf"
+                        | "com.apple.flat-rtfd"
+                        | "NeXT Rich Text Format v1.0 pasteboard type" => {
+                            has_rtf = true;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -402,8 +438,88 @@ mod platform {
                 .stringForType(NSPasteboardTypeString)
                 .map(|s| s.to_string())
                 .filter(|s| !s.trim().is_empty());
-            Some((count, text))
+
+            // Safari "Copy Image" places `public.tiff` alongside the image's URL string, whereas
+            // spreadsheet/document copies place tabular or prose text with TIFF or RTF.
+            let text_is_url_only = text.as_deref().is_some_and(|t| {
+                let tr = t.trim();
+                (tr.starts_with("https://") || tr.starts_with("http://"))
+                    && !tr.chars().any(char::is_whitespace)
+            });
+
+            // Capture images (screenshots, browser "Copy Image", Preview, Photos, Figma, Slack)
+            // while avoiding Finder file icons (`public.file-url`) and rich-text copies (`public.rtf`).
+            let allow_image = !has_file_url && !(has_rtf && text.is_some());
+            if allow_image
+                && (has_png || has_jpeg || (has_tiff && (text.is_none() || text_is_url_only)))
+                && let Some(meta) =
+                    read_and_persist_pasteboard_image(&pb, has_png, has_jpeg, has_tiff)
+            {
+                return Some((count, Some(ObservedClip::Image(meta))));
+            }
+
+            Some((count, text.map(ObservedClip::Text)))
         }
+    }
+
+    /// Reads PNG (or transcodes JPEG/TIFF via `NSBitmapImageRep`) from `pb`, validates with Rune's
+    /// `ClipboardImage`, and persists to `clipboard_images/<hash>.png` on the monitor thread.
+    unsafe fn read_and_persist_pasteboard_image(
+        pb: &NSPasteboard,
+        has_png: bool,
+        has_jpeg: bool,
+        has_tiff: bool,
+    ) -> Option<ClipImageMeta> {
+        if has_png
+            && let Some(data) = unsafe { pb.dataForType(NSPasteboardTypePNG) }
+            && !data.is_empty()
+            && data.len() <= MAX_IMAGE_BYTES
+            && let Some(img) = rune::ClipboardImage::from_png(unsafe { data.as_bytes_unchecked() })
+        {
+            let (w, h) = img.size();
+            return persist_image_png(img.png(), w, h);
+        }
+
+        if has_jpeg {
+            let jpeg_type = NSString::from_str("public.jpeg");
+            if let Some(jpeg_data) = pb.dataForType(&jpeg_type)
+                && let Some(meta) =
+                    unsafe { transcode_bitmap_to_png(&jpeg_data, MAX_IMAGE_BYTES) }
+            {
+                return Some(meta);
+            }
+        }
+
+        if has_tiff
+            && let Some(tiff_data) = unsafe { pb.dataForType(NSPasteboardTypeTIFF) }
+            && let Some(meta) = unsafe { transcode_bitmap_to_png(&tiff_data, MAX_TIFF_BYTES) }
+        {
+            return Some(meta);
+        }
+        None
+    }
+
+    /// Decodes a pasteboard bitmap (JPEG or TIFF) via AppKit's `NSBitmapImageRep`, re-encodes as
+    /// PNG, validates with Rune's `ClipboardImage`, and persists to disk.
+    unsafe fn transcode_bitmap_to_png(data: &NSData, max_input_bytes: usize) -> Option<ClipImageMeta> {
+        if data.is_empty() || data.len() > max_input_bytes {
+            return None;
+        }
+        let rep = NSBitmapImageRep::imageRepWithData(data)?;
+        let (w, h) = (rep.pixelsWide(), rep.pixelsHigh());
+        if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
+            return None;
+        }
+        let props = NSDictionary::new();
+        let png_data: Retained<NSData> = unsafe {
+            rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props)
+        }?;
+        if png_data.is_empty() || png_data.len() > MAX_IMAGE_BYTES {
+            return None;
+        }
+        let img = rune::ClipboardImage::from_png(unsafe { png_data.as_bytes_unchecked() })?;
+        let (iw, ih) = img.size();
+        persist_image_png(img.png(), iw, ih)
     }
 
     fn frontmost_app_localized_name() -> Option<String> {
@@ -519,7 +635,9 @@ mod platform {
     pub struct MacClipboardMonitor;
 
     impl MacClipboardMonitor {
-        pub fn start(_on_clip: impl Fn(String, Option<String>) + Send + 'static) -> Option<Self> {
+        pub fn start(
+            _on_clip: impl Fn(ObservedClip, Option<String>) + Send + 'static,
+        ) -> Option<Self> {
             None
         }
     }

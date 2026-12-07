@@ -140,7 +140,7 @@ fn spawn_app_scan(handle: AppHandle<OpenCommandState>) {
         };
 
         handle.update(move |s, tx| {
-            s.set_clipboard_history(clip_history);
+            s.set_clipboard_history(clip_history, tx.scale());
             s.set_indexed_apps(apps, predictor, tx.scale());
             tx.instant();
         });
@@ -221,8 +221,9 @@ fn main() {
                 s.load_scene_fixture("", 1, true);
                 s.cmd_held = true;
             }),
-            ("clipboard", |s| s.load_clipboard_scene_fixture("", 2)),
-            ("clipboard-color", |s| s.load_clipboard_scene_fixture("", 1)),
+            ("clipboard", |s| s.load_clipboard_scene_fixture("", 3, true)),
+            ("clipboard-image", |s| s.load_clipboard_scene_fixture("", 1, true)),
+            ("clipboard-color", |s| s.load_clipboard_scene_fixture("", 2, true)),
             ("clipboard-cmd", |s| s.load_scene_fixture("clip", 0, true)),
             ("empty", |s| s.load_scene_fixture("xyzzy", 0, false)),
         ],
@@ -357,11 +358,11 @@ fn main() {
                 *ready_observer.borrow_mut() = Some(observer);
             }
 
-            // Start lightweight background NSPasteboard monitor (skips password managers).
+            // Start lightweight background NSPasteboard monitor (captures text & images; skips password managers).
             let clip_handle = ready_handle.clone();
-            if let Some(monitor) = MacClipboardMonitor::start(move |text, source_app| {
-                clip_handle.update(move |s, _| {
-                    s.observe_clipboard_text(text, source_app);
+            if let Some(monitor) = MacClipboardMonitor::start(move |clip, source_app| {
+                clip_handle.update(move |s, tx| {
+                    s.observe_clipboard(clip, source_app, tx.scale());
                 });
             }) {
                 *ready_clipboard.borrow_mut() = Some(monitor);
@@ -682,7 +683,7 @@ mod tests {
 
         assert_eq!(rt.state.mode, state::PanelMode::Clipboard);
         assert!(rt.find("clipboard-split").is_some());
-        assert_eq!(rt.state.clip_matches.len(), 7);
+        assert_eq!(rt.state.clip_matches.len(), 8);
 
         rt.key(KeyEvent::from(Key::Text("github".into())));
         rt.frame(1.0 / 60.0);
@@ -770,5 +771,36 @@ mod tests {
         rt.frame(1.0 / 60.0);
         assert_eq!(mem.text().as_deref().map(String::as_str), Some(second_text.as_str()));
         assert_eq!(rt.shell_request, Some(Shell::Close));
+    }
+
+    #[test]
+    fn clipboard_image_filters_and_recopies_rich_image_to_clipboard() {
+        let mut rt = make_runtime("");
+        let mem = rune::clipboard::memory();
+        rt.use_clipboard(&mem);
+
+        let mut ev = KeyEvent::from(Key::Command('v'));
+        ev.mods.shift = true;
+        rt.key(ev);
+        rt.frame(1.0 / 60.0);
+
+        rt.key(KeyEvent::from(Key::Text("image".into())));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.clip_matches.len(), 1);
+        assert!(rt.find("clip-preview-image-frame").is_some());
+
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.shell_request, Some(Shell::Close));
+        let copied_img = mem
+            .content()
+            .and_then(|c| c.image().cloned())
+            .expect("image clip should copy rich PNG image to clipboard");
+        assert_eq!(copied_img.size(), (320, 200));
+        assert_eq!(
+            rt.state.clipboard_history.entries()[0].kind,
+            clipboard_history::ClipKind::Image
+        );
     }
 }
